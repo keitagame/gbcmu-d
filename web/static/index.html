@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>gb-emu Web</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    background: #14151a;
+    color: #e8e8e8;
+    font-family: -apple-system, "Segoe UI", "Hiragino Kaku Gothic ProN", sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    margin: 0;
+    padding: 24px 12px 60px;
+  }
+  h1 { font-size: 1.2rem; font-weight: 600; margin: 0 0 4px; }
+  #sub { color: #9a9aa5; font-size: 0.85rem; margin-bottom: 16px; }
+  #screen-wrap {
+    background: #000;
+    padding: 10px;
+    border-radius: 10px;
+    box-shadow: 0 8px 30px rgba(0,0,0,0.5);
+  }
+  canvas {
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    width: 480px;
+    height: 432px;
+    display: block;
+    background: #9bbc0f;
+  }
+  #controls {
+    margin-top: 18px;
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  button, input[type=file]::file-selector-button {
+    background: #2a2c36;
+    color: #eee;
+    border: 1px solid #3d3f4d;
+    border-radius: 6px;
+    padding: 8px 14px;
+    font-size: 0.85rem;
+    cursor: pointer;
+  }
+  button:hover { background: #353744; }
+  #status { font-size: 0.8rem; color: #9a9aa5; margin-top: 10px; min-height: 1.2em; }
+  #keymap {
+    margin-top: 22px;
+    font-size: 0.78rem;
+    color: #82838d;
+    max-width: 480px;
+    text-align: center;
+    line-height: 1.6;
+  }
+  kbd {
+    background: #23242c;
+    border: 1px solid #3a3b46;
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-family: inherit;
+  }
+</style>
+</head>
+<body>
+  <h1>Rust Game Boy(Color) Emulator — Web</h1>
+  <div id="sub">サーバー側でエミュレータ本体を実行し、ブラウザにフレームをストリーミングします</div>
+
+  <div id="screen-wrap">
+    <canvas id="screen" width="160" height="144"></canvas>
+  </div>
+
+  <div id="controls">
+    <input type="file" id="romfile" accept=".gb,.gbc">
+    <button id="fullscreenBtn">全画面</button>
+    <button id="soundBtn">サウンド有効化</button>
+  </div>
+
+  <div id="status">ROMファイルを選択して開始してください</div>
+
+  <div id="keymap">
+    十字キー: <kbd>矢印キー</kbd> / <kbd>WASD</kbd> &nbsp;|&nbsp;
+    A: <kbd>K</kbd> / <kbd>Z</kbd> &nbsp;|&nbsp;
+    B: <kbd>J</kbd> / <kbd>X</kbd> &nbsp;|&nbsp;
+    START: <kbd>Enter</kbd> &nbsp;|&nbsp;
+    SELECT: <kbd>Space</kbd>
+  </div>
+
+<script>
+const canvas = document.getElementById('screen');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const imgData = ctx.createImageData(160, 144);
+
+let ws = null;
+let audioCtx = null;
+let audioEnabled = false;
+let nextAudioTime = 0;
+
+const keyState = { up:false, down:false, left:false, right:false, a:false, b:false, start:false, select:false };
+
+function setStatus(s) { statusEl.textContent = s; }
+
+function keyToAction(code) {
+  switch (code) {
+    case 'ArrowUp': case 'KeyW': return 'up';
+    case 'ArrowDown': case 'KeyS': return 'down';
+    case 'ArrowLeft': case 'KeyA': return 'left';
+    case 'ArrowRight': case 'KeyD': return 'right';
+    case 'KeyK': case 'KeyZ': return 'a';
+    case 'KeyJ': case 'KeyX': return 'b';
+    case 'Enter': return 'start';
+    case 'Space': return 'select';
+    default: return null;
+  }
+}
+
+function packInput() {
+  let b = 0;
+  if (keyState.up) b |= 1;
+  if (keyState.down) b |= 2;
+  if (keyState.left) b |= 4;
+  if (keyState.right) b |= 8;
+  if (keyState.a) b |= 16;
+  if (keyState.b) b |= 32;
+  if (keyState.start) b |= 64;
+  if (keyState.select) b |= 128;
+  return b;
+}
+
+function sendInput() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const buf = new Uint8Array(2);
+  buf[0] = 1; // tag: input
+  buf[1] = packInput();
+  ws.send(buf);
+}
+
+window.addEventListener('keydown', (e) => {
+  const act = keyToAction(e.code);
+  if (act) { keyState[act] = true; sendInput(); e.preventDefault(); }
+});
+window.addEventListener('keyup', (e) => {
+  const act = keyToAction(e.code);
+  if (act) { keyState[act] = false; sendInput(); e.preventDefault(); }
+});
+
+document.getElementById('fullscreenBtn').addEventListener('click', () => {
+  document.getElementById('screen-wrap').requestFullscreen?.();
+});
+
+document.getElementById('soundBtn').addEventListener('click', () => {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 44100 });
+  audioCtx.resume();
+  audioEnabled = true;
+  nextAudioTime = audioCtx.currentTime + 0.05;
+  setStatus('サウンド有効');
+});
+
+function playAudioChunk(floatData) {
+  if (!audioEnabled || !audioCtx) return;
+  const frames = floatData.length / 2;
+  if (frames <= 0) return;
+  const buffer = audioCtx.createBuffer(2, frames, 44100);
+  const left = buffer.getChannelData(0);
+  const right = buffer.getChannelData(1);
+  for (let i = 0; i < frames; i++) {
+    left[i] = floatData[i * 2];
+    right[i] = floatData[i * 2 + 1];
+  }
+  const src = audioCtx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(audioCtx.destination);
+  const startAt = Math.max(nextAudioTime, audioCtx.currentTime + 0.02);
+  src.start(startAt);
+  nextAudioTime = startAt + buffer.duration;
+}
+
+function connectAndStream(romBytes) {
+  if (ws) { ws.close(); }
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.hostname}:${Number(location.port) + 1}/`);
+  ws.binaryType = 'arraybuffer';
+
+  ws.onopen = () => {
+    setStatus('接続完了。ROMを送信中...');
+    const msg = new Uint8Array(romBytes.byteLength + 1);
+    msg[0] = 0; // tag: rom upload
+    msg.set(new Uint8Array(romBytes), 1);
+    ws.send(msg);
+    setStatus('プレイ中');
+  };
+
+  ws.onmessage = (ev) => {
+    const data = new Uint8Array(ev.data);
+    const tag = data[0];
+    if (tag === 0) {
+      // frame: RGBA8888, 160*144*4 bytes
+      imgData.data.set(data.subarray(1));
+      ctx.putImageData(imgData, 0, 0);
+    } else if (tag === 1) {
+      // audio: interleaved stereo f32 LE
+      const floatData = new Float32Array(data.buffer, data.byteOffset + 1, (data.byteLength - 1) / 4);
+      playAudioChunk(floatData);
+    } else if (tag === 2) {
+      // title text
+      const title = new TextDecoder().decode(data.subarray(1));
+      document.title = 'gb-emu — ' + title;
+    }
+  };
+
+  ws.onclose = () => setStatus('接続が切断されました');
+  ws.onerror = () => setStatus('接続エラー');
+}
+
+document.getElementById('romfile').addEventListener('change', (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  setStatus('ROM読込中...');
+  file.arrayBuffer().then(connectAndStream);
+});
+</script>
+</body>
+</html>

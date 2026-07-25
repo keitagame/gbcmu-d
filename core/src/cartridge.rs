@@ -1,5 +1,24 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Returns the current Unix time in seconds, used only for the MBC3 RTC.
+/// `SystemTime::now()` panics on the `wasm32-unknown-unknown` target (no OS
+/// clock available without a JS shim), so we fall back to a fixed epoch
+/// there. This means MBC3 real-time-clock games will see time frozen in
+/// browser (WASM) builds instead of crashing; every other platform (native
+/// CUI/GUI, and the WebSocket-streaming `gb-web` server, which runs natively)
+/// gets a real wall-clock RTC.
+#[cfg(not(target_arch = "wasm32"))]
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+#[cfg(target_arch = "wasm32")]
+fn now_secs() -> u64 {
+    0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum MbcType {
     None,
@@ -84,10 +103,7 @@ impl Cartridge {
             .map(|&b| b as char)
             .collect();
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now = now_secs();
 
         Cartridge {
             rom,
@@ -240,11 +256,7 @@ impl Cartridge {
     }
 
     fn latch_rtc(&mut self) {
-        let elapsed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            .saturating_sub(self.rtc_base);
+        let elapsed = now_secs().saturating_sub(self.rtc_base);
         let s = elapsed % 60;
         let m = (elapsed / 60) % 60;
         let h = (elapsed / 3600) % 24;
